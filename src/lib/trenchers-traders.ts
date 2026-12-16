@@ -25,7 +25,10 @@
 //
 // DATA FLOOR: reused from `trenchers-analytics.ts` (2026-07-25).
 
-import { TRADING_FLOOR_ISO } from "@/src/lib/trenchers-analytics";
+import {
+  LIVE_BOT_IDS_SQL,
+  TRADING_FLOOR_ISO,
+} from "@/src/lib/trenchers-analytics";
 import { getTrenchersPool } from "@/src/lib/trenchers-db";
 
 /** One row of the per-user breakdown. `bots` / `pnlSol` are only populated for
@@ -79,6 +82,13 @@ export async function fetchTradersForDay(
   // `SUM(COALESCE(pnl,0) - fees)` the terminal uses in repo_bots.rs. COALESCE is
   // load-bearing: buy rows have NULL PnL and would otherwise drop their fee.
   // `count(DISTINCT bot_id)` = how many of their bots fired.
+  //
+  // `bot_id = ANY (LIVE_BOT_IDS_SQL)` is what makes this fast (TRE-13355).
+  // `bot_trades` has no index that starts with `created_at`, so without the
+  // bot list Postgres walked a whole index for one day: 56 s on prod. With it,
+  // it reads `idx_bot_trades_bot (bot_id, created_at)` for that day only:
+  // under 1 s, same rows (702 = 702 for 2026-12-15). Do not remove it, and see
+  // the note on `LIVE_BOT_IDS_SQL` before rewriting it as a join.
   const botQ = pool.query<{
     user_id: string | null;
     username: string | null;
@@ -101,7 +111,8 @@ export async function fetchTradersForDay(
             max(bt.created_at)                    AS last_trade_at
        FROM bot_trades bt
        LEFT JOIN users u ON u.id = bt.user_id
-      WHERE bt.status = 'confirmed'
+      WHERE bt.bot_id = ANY (${LIVE_BOT_IDS_SQL})
+        AND bt.status = 'confirmed'
         AND bt.signature NOT LIKE 'paper%'
         AND bt.created_at >= $1::date
         AND bt.created_at <  ($1::date + INTERVAL '1 day')
@@ -174,6 +185,7 @@ export async function fetchTradersForDay(
 // NOTE: deliberately NOT wrapped in `unstable_cache`. That helper keys on its
 // static `keyParts`, not reliably on the wrapped function's date argument, so
 // every day collided into one cache entry and the drill-down served the same
-// day for every bar. The query is a single-day, indexed aggregate run only on
-// an explicit user click, so we just query live each time; the route is
+// day for every bar. The query is a single-day aggregate run only on an
+// explicit user click. The bot leg is indexed through the bot list (see
+// above) and `trades` is small, so we just query live each time; the route is
 // force-dynamic to match.
